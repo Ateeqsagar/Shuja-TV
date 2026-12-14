@@ -168,6 +168,7 @@ fun NovaApp(vm: Vm, onExit: () -> Unit) {
             if (vm.settingsOpen) SettingsScreen(vm)
             if (vm.detail != null) SeriesScreen(vm)
             if (vm.movie != null) MovieScreen(vm)
+            vm.trailerReq?.let { TrailerScreen(vm, it) }
             vm.playing?.let { p -> PlayerScreen(p.first, p.second, vm) { vm.stop() } }
         }
         vm.pinReq?.let { r -> PinDialog(r.create, r.title, { vm.submitPin(it) }) { vm.cancelPin() } }
@@ -654,6 +655,8 @@ fun TopBar(vm: Vm) {
         Spacer(Modifier.width(4.dp))
         NavTab("Settings", false) { vm.settingsOpen = true }
         Spacer(Modifier.width(8.dp))
+        VoiceButton { vm.query = it }
+        Spacer(Modifier.width(8.dp))
         SearchBox(vm.query, { vm.query = it }, Modifier.width(260.dp)) { fm.moveFocus(FocusDirection.Down) }
     }
 }
@@ -1107,8 +1110,9 @@ fun PosterCard(vm: Vm, item: Item, onClick: () -> Unit) {
     val hidden = vm.isHidden(item)
     val mask = locked && !vm.unlocked
     var broken by remember(item.id) { mutableStateOf(false) }
+    var badFetched by remember(item.id) { mutableStateOf(false) }
     val needsPoster = !live && !mask && (item.icon == null || broken)
-    val fetched = if (needsPoster) vm.posters[vm.itemKey(item)] else null
+    val fetched = if (needsPoster && !badFetched) vm.posters[vm.itemKey(item)] else null
     val shown: String? = fetched ?: (if (broken) null else item.icon)
     val showLabel = cfg.titles || shown == null || f
     if (needsPoster && cfg.meta) {
@@ -1136,11 +1140,20 @@ fun PosterCard(vm: Vm, item: Item, onClick: () -> Unit) {
             AsyncImage(
                 model = shown, contentDescription = null,
                 contentScale = if (live) ContentScale.Fit else ContentScale.Crop,
-                onError = { broken = true },
+                onError = { if (fetched != null) { badFetched = true } else { broken = true } },
+                // Some providers send a tiny "no picture" image instead of nothing: treat it as missing.
+                onSuccess = { st ->
+                    if (!live) {
+                        val d = st.result.drawable
+                        if (d.intrinsicWidth in 1..48 || d.intrinsicHeight in 1..48) {
+                            if (fetched != null) { badFetched = true } else { broken = true }
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxSize().then(if (live) Modifier.padding(14.dp) else Modifier)
             )
         } else {
-            Text(item.name.take(1).uppercase(), color = Red, fontSize = 36.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.Center))
+            ArtPlaceholder(item.name, Modifier.fillMaxSize(), letterOnly = true)
         }
         val fav = vm.favKeys.isNotEmpty() && vm.itemKey(item) in vm.favKeys
         if ((locked && !mask) || hidden || fav) {
@@ -1166,6 +1179,52 @@ fun PosterCard(vm: Vm, item: Item, onClick: () -> Unit) {
     }
 }
 
+/**
+ * Stand-in picture when a title has no thumbnail at all: a colour gradient (always the same colour for the same title)
+ * with the first letter, or label, so cards never look empty.
+ */
+@Composable
+fun ArtPlaceholder(name: String, modifier: Modifier = Modifier, letterOnly: Boolean = false, label: String? = null) {
+    val hue = ((name.lowercase().hashCode() and 0x7fffffff) % 360).toFloat()
+    val c1 = Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, 0.55f, 0.40f)))
+    val c2 = Color(android.graphics.Color.HSVToColor(floatArrayOf((hue + 40f) % 360f, 0.6f, 0.16f)))
+    Box(modifier.background(Brush.verticalGradient(listOf(c1, c2))), contentAlignment = Alignment.Center) {
+        if (letterOnly) {
+            val t = label?.takeIf { it.isNotBlank() } ?: name.trim().take(1).uppercase()
+            Text(t, color = Color.White.copy(.9f), fontSize = if (t.length > 2) 22.sp else 36.sp, fontWeight = FontWeight.Black, maxLines = 1)
+        } else {
+            val shown = MetaLookup.clean(name).first.ifBlank { name }
+            Text(
+                shown, color = Color.White.copy(.92f), fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                maxLines = 5, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(14.dp)
+            )
+        }
+    }
+}
+
+/** Shows the first picture of the list that loads (and is not a tiny dummy image); if none does, the placeholder. */
+@Composable
+fun ArtImage(name: String, urls: List<String?>, modifier: Modifier = Modifier, letterOnly: Boolean = false, label: String? = null) {
+    val list = urls.filter { !it.isNullOrBlank() }.map { it.orEmpty() }.distinct()
+    var tried by remember(list) { mutableIntStateOf(0) }
+    val url = list.getOrNull(tried)
+    Box(modifier) {
+        if (url == null) {
+            ArtPlaceholder(name, Modifier.fillMaxSize(), letterOnly, label)
+        } else {
+            AsyncImage(
+                model = url, contentDescription = null, contentScale = ContentScale.Crop,
+                onError = { tried++ },
+                onSuccess = { st ->
+                    val d = st.result.drawable
+                    if (d.intrinsicWidth in 1..48 || d.intrinsicHeight in 1..48) tried++
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
 // ---------------- series ----------------
 
 @Composable
@@ -1179,9 +1238,10 @@ fun EpRow(vm: Vm, ep: Item, modifier: Modifier = Modifier, onClick: () -> Unit) 
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Box(Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(4.dp)).background(Color(0xFF2A2A2A))) {
-            if (ep.icon != null) AsyncImage(model = ep.icon, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        }
+        ArtImage(
+            ep.name, listOf(ep.icon), Modifier.width(128.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(4.dp)).background(Color(0xFF2A2A2A)),
+            letterOnly = true, label = ep.name.substringBefore(' ')
+        )
         Text(ep.name, color = if (f) Color.Black else Color.White, fontSize = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         if (resume) Tag("CONTINUE", Red)
     }
@@ -1203,13 +1263,10 @@ fun SeriesScreen(vm: Vm) {
         ) {
             Column(Modifier.width(250.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val meta = info?.meta
-                val poster: String? = if (meta != null && meta.poster.isNotBlank()) meta.poster else d.icon
-                if (poster != null) {
-                    AsyncImage(
-                        model = poster, contentDescription = null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Panel)
-                    )
-                }
+                ArtImage(
+                    d.name, listOf(meta?.poster, d.icon, vm.posters[vm.itemKey(d)]),
+                    Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Panel)
+                )
                 Text(d.name, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 if (meta != null) {
                     val line = listOf(meta.year, meta.genre, if (meta.rating.isNotBlank()) "Rating ${meta.rating}" else "")
@@ -1222,6 +1279,17 @@ fun SeriesScreen(vm: Vm) {
                 Btn("Back", Modifier.fillMaxWidth().focusRequester(back), fill = KeyBg, fontSize = 18.sp) { vm.closeDetail() }
             }
             Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Trailer button on the left, the season tabs next to it.
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Btn("▶  Trailer", fill = KeyBg, fontSize = 16.sp, hPad = 18.dp) { vm.openTrailer(d, true, info?.meta) }
+                    if (info != null && info.eps.isNotEmpty()) {
+                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(info.eps.keys.toList()) { sn ->
+                                NavTab(if (sn == 0) "Specials" else "Season $sn", sn == season) { season = sn }
+                            }
+                        }
+                    }
+                }
                 when {
                     info == null -> {
                         if (err != null) Text(err, color = Color(0xFFE87C03), fontSize = 18.sp)
@@ -1229,14 +1297,8 @@ fun SeriesScreen(vm: Vm) {
                     }
                     info.eps.isEmpty() -> Text("No episodes found for this series.", color = Dim, fontSize = 18.sp)
                     else -> {
-                        val seasons = info.eps.keys.toList()
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(seasons) { sn ->
-                                NavTab(if (sn == 0) "Specials" else "Season $sn", sn == season) { season = sn }
-                            }
-                        }
                         val eps = info.eps[season] ?: emptyList()
-                        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(eps) { i, ep ->
                                 EpRow(vm, ep, if (i == 0) Modifier.focusRequester(fr) else Modifier) {
                                     vm.play(allEps, allEps.indexOf(ep))
@@ -1250,6 +1312,8 @@ fun SeriesScreen(vm: Vm) {
         LaunchedEffect(info, season) {
             if (info != null && info.eps.isNotEmpty()) fr.grab() else back.grab()
         }
+        // No picture from the provider: look one up, so the detail page is not empty either.
+        LaunchedEffect(d.id) { vm.ensurePoster(d) }
     }
 }
 
@@ -1267,12 +1331,10 @@ fun MovieScreen(vm: Vm) {
             Modifier.fillMaxSize().padding(horizontal = 56.dp, vertical = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(36.dp)
         ) {
-            val poster: String? = if (meta != null && meta.poster.isNotBlank()) meta.poster else (vm.posters[vm.itemKey(m)] ?: m.icon)
-            Box(Modifier.width(260.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Panel)) {
-                if (poster != null) {
-                    AsyncImage(model = poster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                }
-            }
+            ArtImage(
+                m.name, listOf(meta?.poster, vm.posters[vm.itemKey(m)], m.icon),
+                Modifier.width(260.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Panel)
+            )
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(m.name, color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (meta == null) {
@@ -1291,13 +1353,18 @@ fun MovieScreen(vm: Vm) {
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Btn(if (resume) "Continue" else "Play", Modifier.focusRequester(fr), fill = Color.White, textColor = Color.Black) { vm.play(listOf(m), 0) }
+                    Btn("▶  Trailer", fill = KeyBg, fontSize = 18.sp) { vm.openTrailer(m, false, meta) }
                     Btn(if (fav) "Remove favorite" else "Add favorite", fill = KeyBg, fontSize = 18.sp) { vm.toggleFav(m) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Btn("Lock / hide", fill = KeyBg, fontSize = 18.sp) { vm.openMenu(m) }
                     Btn("Back", fill = KeyBg, fontSize = 18.sp) { vm.closeMovie() }
                 }
             }
         }
         LaunchedEffect(Unit) { fr.grab() }
+        // No picture from the provider: look one up, so the detail page is not empty either.
+        LaunchedEffect(m.id) { vm.ensurePoster(m) }
     }
 }
 

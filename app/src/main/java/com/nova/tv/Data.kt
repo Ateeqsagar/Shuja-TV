@@ -93,6 +93,9 @@ class Hist(val item: Item, val series: Item?, val at: Long)
 
 class ResumeReq(val list: List<Item>, val index: Int, val posMs: Long)
 
+/** The trailer screen: searching = still looking for a trailer, otherwise trailer says what was found (may be empty). */
+class TrailerReq(val title: String, val trailer: Trailer, val searching: Boolean)
+
 class PinReq(val title: String, val create: Boolean, val onOk: () -> Unit)
 class MenuTarget(val item: Item, val catId: String, val catName: String)
 
@@ -380,7 +383,8 @@ class Xtream(private val a: Account, private val ua: String) {
                 poster = inf.s("cover"), plot = inf.s("plot"), rating = inf.s("rating"),
                 year = inf.s("releaseDate").ifBlank { inf.s("release_date") }.take(4),
                 genre = inf.s("genre"), cast = inf.s("cast"),
-                duration = inf.s("episode_run_time").let { if (it.isBlank()) "" else "$it min" }
+                duration = inf.s("episode_run_time").let { if (it.isBlank()) "" else "$it min" },
+                trailer = inf.s("youtube_trailer")
             )
             val epsObj = root.optJSONObject("episodes")
             val map = LinkedHashMap<Int, List<Item>>()
@@ -465,7 +469,8 @@ class Xtream(private val a: Account, private val ua: String) {
             plot = info.s("plot").ifBlank { info.s("description") },
             rating = info.s("rating"),
             year = info.s("releasedate").ifBlank { info.s("release_date") }.take(4),
-            genre = info.s("genre"), cast = info.s("cast"), duration = info.s("duration")
+            genre = info.s("genre"), cast = info.s("cast"), duration = info.s("duration"),
+            trailer = info.s("youtube_trailer")
         )
     }
 
@@ -575,6 +580,11 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
     private val metaGate = Semaphore(2)
     var movie by mutableStateOf<Item?>(null); private set
     var movieMeta by mutableStateOf<Meta?>(null); private set
+    private val posterRetryAt = HashMap<String, Long>()
+
+    // ---- trailer ----
+    var trailerReq by mutableStateOf<TrailerReq?>(null); private set
+    private var trailerJob: Job? = null
 
     // ---- favorites ----
     var favKeys by mutableStateOf<Set<String>>(favSp.getStringSet("k", emptySet())?.toSet() ?: emptySet()); private set
@@ -787,7 +797,7 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
     fun refreshAll() {
         val a = account
         if (a != null && a.mode == 1) { connect(a); return }
-        libs.clear(); errs.clear(); epgMap.clear(); posterTried.clear()
+        libs.clear(); errs.clear(); epgMap.clear(); posterTried.clear(); posterRetryAt.clear()
         startLoading()
     }
 
@@ -855,6 +865,7 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
         hist = emptyList(); histSp.edit().clear().apply()
         profilePick = false; listPick = null
         m3uEps = emptyMap(); showIntro = false; movie = null; movieMeta = null; posters.clear()
+        closeTrailer(); posterRetryAt.clear()
     }
 
     // ---- rows / search ----
@@ -953,19 +964,52 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
         if (posters.containsKey(k) || posterTried.contains(k)) return
         val saved = posterSp.getString(k, null)
         if (saved != null) { posters[k] = saved; posterTried.add(k); return }
+        // A failed look-up (no match, or the network was down) is tried again after a while, not only after a restart.
+        val wait = posterRetryAt[k]
+        if (wait != null && System.currentTimeMillis() < wait) return
         try {
             val m = metaGate.withPermit { MetaLookup.find(item.name, item.type == T_SERIES, ua()) }
-            posterTried.add(k)
             val url = m?.poster ?: ""
             if (url.isNotBlank()) {
+                posterTried.add(k)
+                posterRetryAt.remove(k)
                 posters[k] = url
                 posterSp.edit().putString(k, url).apply()
+            } else {
+                posterRetryAt[k] = System.currentTimeMillis() + 10 * 60_000L
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            posterTried.add(k)
+            posterRetryAt[k] = System.currentTimeMillis() + 2 * 60_000L
         }
+    }
+
+    // ---- trailers ----
+    /**
+     * Opens the trailer screen for a movie or series. The link the provider already gave is used first;
+     * otherwise the trailer is looked up online. The screen shows "searching" meanwhile.
+     */
+    fun openTrailer(item: Item, series: Boolean, known: Meta?) {
+        trailerJob?.cancel()
+        trailerReq = TrailerReq(item.name, Trailer(), true)
+        trailerJob = viewModelScope.launch {
+            var t = parseTrailer(known?.trailer ?: "")
+            if (!t.ok) {
+                try {
+                    t = MetaLookup.trailer(item.name, series, ua())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                }
+            }
+            trailerReq = TrailerReq(item.name, t, false)
+        }
+    }
+
+    fun closeTrailer() {
+        trailerJob?.cancel()
+        trailerReq = null
     }
 
     fun play(list: List<Item>, i: Int) {

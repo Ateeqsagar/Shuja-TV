@@ -19,14 +19,38 @@ data class Meta(
     val year: String = "",
     val genre: String = "",
     val cast: String = "",
-    val duration: String = ""
+    val duration: String = "",
+    /** A YouTube video id / link, or a direct video link. Blank when unknown. */
+    val trailer: String = ""
 ) {
     fun merge(o: Meta?): Meta = if (o == null) this else Meta(
         poster.ifBlank { o.poster }, plot.ifBlank { o.plot }, rating.ifBlank { o.rating },
-        year.ifBlank { o.year }, genre.ifBlank { o.genre }, cast.ifBlank { o.cast }, duration.ifBlank { o.duration }
+        year.ifBlank { o.year }, genre.ifBlank { o.genre }, cast.ifBlank { o.cast }, duration.ifBlank { o.duration },
+        trailer.ifBlank { o.trailer }
     )
 
     val complete: Boolean get() = poster.isNotBlank() && plot.isNotBlank()
+}
+
+/** What a trailer lookup found: a YouTube video id, or a direct video link (mp4 / m3u8 ...). */
+class Trailer(val yt: String = "", val url: String = "") {
+    val ok: Boolean get() = yt.isNotBlank() || url.isNotBlank()
+}
+
+private val RX_YT_LINK = Regex("""(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{11})""")
+private val RX_YT_ID = Regex("""^[A-Za-z0-9_-]{11}$""")
+private val DIRECT_EXT = listOf(".mp4", ".m4v", ".mov", ".webm", ".m3u8")
+
+/** Accepts a bare YouTube id, any YouTube link, or a direct video link (what IPTV panels and iTunes give). */
+fun parseTrailer(raw: String): Trailer {
+    val s = raw.trim()
+    if (s.isEmpty() || s == "null") return Trailer()
+    if (RX_YT_ID.matches(s)) return Trailer(yt = s)
+    val m = RX_YT_LINK.find(s)
+    if (m != null) return Trailer(yt = m.groupValues[1])
+    val path = s.substringBefore('?').lowercase()
+    if (s.startsWith("http") && DIRECT_EXT.any { path.endsWith(it) }) return Trailer(url = s)
+    return Trailer()
 }
 
 private fun JSONObject.v(k: String): String {
@@ -122,7 +146,7 @@ object MetaLookup {
         null
     }
 
-    private fun cinemeta(title: String, year: String, series: Boolean, ua: String): Meta? {
+    private fun cinemetaPick(title: String, year: String, series: Boolean, ua: String): JSONObject? {
         val kind = if (series) "series" else "movie"
         val q = enc(title).replace("+", "%20")
         val raw = http("https://v3-cinemeta.strem.io/catalog/$kind/top/search=$q.json", ua) ?: return null
@@ -137,7 +161,36 @@ object MetaLookup {
             }
             if (best == null) best = m
         }
-        val b = best ?: return null
+        return best
+    }
+
+    /** Trailer (YouTube id) of the best Cinemeta match, from the full details page of that title. */
+    private fun cinemetaTrailer(title: String, year: String, series: Boolean, ua: String): String? {
+        val b = cinemetaPick(title, year, series, ua) ?: return null
+        val id = b.v("imdb_id").ifBlank { b.v("id") }
+        if (!id.startsWith("tt")) return null
+        val kind = if (series) "series" else "movie"
+        val raw = http("https://v3-cinemeta.strem.io/meta/$kind/$id.json", ua) ?: return null
+        val m = JSONObject(raw).optJSONObject("meta") ?: return null
+        val streams = m.optJSONArray("trailerStreams")
+        if (streams != null) {
+            for (i in 0 until streams.length()) {
+                val y = streams.optJSONObject(i)?.v("ytId") ?: ""
+                if (y.isNotBlank()) return y
+            }
+        }
+        val list = m.optJSONArray("trailers")
+        if (list != null) {
+            for (i in 0 until list.length()) {
+                val y = list.optJSONObject(i)?.v("source") ?: ""
+                if (y.isNotBlank()) return y
+            }
+        }
+        return null
+    }
+
+    private fun cinemeta(title: String, year: String, series: Boolean, ua: String): Meta? {
+        val b = cinemetaPick(title, year, series, ua) ?: return null
         return Meta(
             poster = b.v("poster"), plot = b.v("description"), rating = b.v("imdbRating"),
             year = b.v("releaseInfo").take(4), genre = b.optJSONArray("genres").joinTop(3),
@@ -179,8 +232,28 @@ object MetaLookup {
         return Meta(
             poster = b.v("artworkUrl100").replace("100x100bb", "600x600bb"),
             plot = b.v("longDescription").ifBlank { b.v("shortDescription") },
-            year = b.v("releaseDate").take(4), genre = b.v("primaryGenreName")
+            year = b.v("releaseDate").take(4), genre = b.v("primaryGenreName"),
+            trailer = b.v("previewUrl")
         )
+    }
+
+    /** TV shows: iTunes lists every season with its artwork, which covers many series TVMaze does not know. */
+    private fun itunesTv(title: String, ua: String): Meta? {
+        val raw = http("https://itunes.apple.com/search?media=tvShow&entity=tvSeason&limit=10&term=" + enc(title), ua) ?: return null
+        val arr = JSONObject(raw).optJSONArray("results") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val show = o.v("collectionName").substringBefore(", Season").substringBefore(" - Season")
+            if (!sameTitle(title, show)) continue
+            val art = o.v("artworkUrl100")
+            if (art.isBlank()) continue
+            return Meta(
+                poster = art.replace("100x100bb", "600x600bb"),
+                plot = o.v("longDescription").ifBlank { o.v("shortDescription") },
+                year = o.v("releaseDate").take(4), genre = o.v("primaryGenreName")
+            )
+        }
+        return null
     }
 
     private fun wiki(title: String, series: Boolean, ua: String): Meta? {
@@ -202,16 +275,59 @@ object MetaLookup {
         return null
     }
 
+    private val RX_LANG = Regex(
+        """\b(hindi|urdu|punjabi|english|tamil|telugu|dubbed|subbed|dual audio|eng sub|pakistani|indian)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** The title as cleaned, then simpler versions of it (no language words, no subtitle after " - " or ":"). */
+    private fun variants(t: String): List<String> {
+        val out = LinkedHashSet<String>()
+        out.add(t)
+        val noLang = RX_SPACES.replace(RX_LANG.replace(t, " "), " ").trim(' ', '-', ':', '|', '/')
+        if (noLang.length >= 3) out.add(noLang)
+        val head = t.split(" - ", ": ", " | ").first().trim()
+        if (head.length >= 3) out.add(head)
+        return out.toList().take(3)
+    }
+
     suspend fun find(name: String, series: Boolean, ua: String): Meta? = withContext(Dispatchers.IO) {
         val (title, year) = clean(name)
         if (title.length < 2) return@withContext null
         var m = Meta()
-        m = m.merge(safe { cinemeta(title, year, series, ua) })
-        if (!m.complete) {
-            m = if (series) m.merge(safe { tvmaze(title, ua) }) else m.merge(safe { itunes(title, year, ua) })
+        for (t in variants(title)) {
+            m = m.merge(safe { cinemeta(t, year, series, ua) })
+            if (!m.complete) {
+                m = if (series) m.merge(safe { tvmaze(t, ua) }) else m.merge(safe { itunes(t, year, ua) })
+            }
+            if (series && m.poster.isBlank()) m = m.merge(safe { itunesTv(t, ua) })
+            if (!m.complete) m = m.merge(safe { wiki(t, series, ua) })
+            // A picture is what the cards need; the simpler title versions are only tried while there is none.
+            if (m.poster.isNotBlank()) break
         }
-        if (!m.complete) m = m.merge(safe { wiki(title, series, ua) })
         if (m.poster.isBlank() && m.plot.isBlank()) null else m
+    }
+
+    /** Finds a trailer: Cinemeta (YouTube trailers of IMDb titles) first, then the short iTunes preview clip for movies. */
+    suspend fun trailer(name: String, series: Boolean, ua: String): Trailer = withContext(Dispatchers.IO) {
+        val (title, year) = clean(name)
+        if (title.length < 2) return@withContext Trailer()
+        val vs = variants(title)
+        for (t in vs) {
+            val y = safe { cinemetaTrailer(t, year, series, ua) }
+            if (!y.isNullOrBlank()) return@withContext Trailer(yt = y)
+            if (year.isNotEmpty()) {
+                val y2 = safe { cinemetaTrailer(t, "", series, ua) }
+                if (!y2.isNullOrBlank()) return@withContext Trailer(yt = y2)
+            }
+        }
+        if (!series) {
+            for (t in vs) {
+                val tr = parseTrailer(safe { itunes(t, year, ua) }?.trailer ?: "")
+                if (tr.ok) return@withContext tr
+            }
+        }
+        Trailer()
     }
 }
 

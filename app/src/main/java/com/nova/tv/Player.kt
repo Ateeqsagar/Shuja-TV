@@ -212,6 +212,8 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
     var menuOpen by remember { mutableStateOf(false) }
     var menuPage by remember { mutableIntStateOf(0) }
     var speed by remember { mutableFloatStateOf(1f) }
+    // Fast forward: 0 = off, otherwise the position in FF_SPEEDS (1 = x2, 2 = x3 ...)
+    var ff by remember { mutableIntStateOf(0) }
     val okLong = remember { booleanArrayOf(false) }
     var numBuf by remember { mutableStateOf("") }
     var sleepMin by remember { mutableIntStateOf(0) }
@@ -484,6 +486,32 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
         }
     }
 
+    // ---- fast forward (hold the right key = x2, press again = x3, x4 ... until OK / play) ----
+    fun ffApply(level: Int) {
+        ff = level
+        if (level <= 0) {
+            player.playbackParameters = PlaybackParameters(speed)
+            player.volume = 1f
+        } else {
+            val v = FF_SPEEDS[level - 1]
+            player.playbackParameters = PlaybackParameters(v)
+            player.volume = if (v > 2f) 0f else 1f   // x3 and faster is silent, like on Netflix
+            player.playWhenReady = true
+        }
+        ping++
+    }
+    fun ffStart() {
+        if (cur.live) return
+        scrub = null
+        hold = null
+        ffApply(1)
+    }
+    fun ffUp() { if (ff in 1 until FF_SPEEDS.size) ffApply(ff + 1) }
+    fun ffDown() { if (ff > 0) ffApply(ff - 1) }
+    fun ffStop() { if (ff > 0) ffApply(0) }
+    // A new video (next episode, another channel) always starts at normal speed.
+    LaunchedEffect(idx) { if (ff != 0) ffApply(0) }
+
     fun togglePlay() {
         player.playWhenReady = !player.playWhenReady
         ping++
@@ -491,6 +519,10 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
 
     /** OK on the remote. A jump that was just made is simply confirmed (and keeps playing); it never pauses it. */
     fun okPress() {
+        if (ff > 0) {
+            ffStop()
+            return
+        }
         val t = scrub
         if (t != null) {
             applySeek(t)
@@ -559,13 +591,36 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
                     else if (k == Key.DirectionDown && showNow) { menuPage = 0; menuOpen = true }
                     ping++; true
                 }
-                Key.DirectionRight, Key.MediaFastForward -> { seekBy(1); true }
-                Key.DirectionLeft, Key.MediaRewind -> { seekBy(-1); true }
+                Key.DirectionRight, Key.MediaFastForward -> {
+                    if (!item.live) {
+                        val rep = e.nativeKeyEvent.repeatCount
+                        if (ff > 0) {
+                            // Fast forward is on: every new press goes one step faster (x3, x4 ...).
+                            if (rep == 0) ffUp()
+                        } else if (k == Key.MediaFastForward) {
+                            if (rep == 0) ffStart()
+                        } else if (rep == 0) {
+                            seekBy(1)
+                        } else if (rep == 1) {
+                            // Key held down: cancel the small skip and switch to fast forward at x2.
+                            ffStart()
+                        }
+                    }
+                    true
+                }
+                Key.DirectionLeft, Key.MediaRewind -> {
+                    if (ff > 0) {
+                        if (e.nativeKeyEvent.repeatCount == 0) ffDown()
+                    } else {
+                        seekBy(-1)
+                    }
+                    true
+                }
                 Key.MediaNext -> { if (idx + 1 < list.size) idx += 1; true }
                 Key.MediaPrevious -> { if (idx > 0) idx -= 1; true }
-                Key.MediaPlayPause -> { togglePlay(); true }
-                Key.MediaPlay -> { player.playWhenReady = true; ping++; true }
-                Key.MediaPause -> { player.playWhenReady = false; ping++; true }
+                Key.MediaPlayPause -> { if (ff > 0) ffStop() else togglePlay(); true }
+                Key.MediaPlay -> { ffStop(); player.playWhenReady = true; ping++; true }
+                Key.MediaPause -> { ffStop(); player.playWhenReady = false; ping++; true }
                 Key.Menu -> { menuPage = 0; menuOpen = true; ping++; true }
                 else -> false
             }
@@ -590,6 +645,12 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
 
         if (buffering && error == null) CircularProgressIndicator(Modifier.align(Alignment.Center).size(56.dp), color = Red, strokeWidth = 5.dp)
         error?.let { Text(it, color = Red, fontSize = 22.sp, textAlign = TextAlign.Center, modifier = Modifier.align(Alignment.Center)) }
+        if (ff > 0 && !item.live) {
+            FfChip(
+                FF_SPEEDS[ff - 1], ff < FF_SPEEDS.size,
+                Modifier.align(Alignment.TopEnd).padding(top = 84.dp, end = 40.dp)
+            ) { if (ff < FF_SPEEDS.size) ffUp() else ffStop() }
+        }
         if (numBuf.isNotEmpty() && item.live) {
             Text(
                 "Channel $numBuf", color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Bold,
@@ -847,11 +908,32 @@ private fun NfControls(
             if (tv) {
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "◀ ▶  skip $backSec / $fwdSec s      OK  play / pause      ▼  options      Hold OK  settings",
+                    "◀ ▶  skip $backSec / $fwdSec s      Hold ▶  fast forward      OK  play / pause      ▼  options      Hold OK  settings",
                     color = Dim, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
                 )
             }
         }
+    }
+}
+
+/** "▶▶ x3" badge shown while fast forward is on, with the keys that control it. */
+@Composable
+private fun FfChip(speed: Float, canFaster: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            Modifier.clip(RoundedCornerShape(50)).background(Red).clickable(onClick = onClick)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("▶▶", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
+            Text(ffName(speed), color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+        }
+        Text(
+            if (canFaster) "▶ faster      ◀ slower      OK  play" else "◀ slower      OK  play",
+            color = Color.White.copy(.85f), fontSize = 14.sp,
+            modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(.55f)).padding(horizontal = 8.dp, vertical = 3.dp)
+        )
     }
 }
 
@@ -1019,6 +1101,10 @@ private fun trackList(t: Tracks, type: Int): List<TrackOpt> {
 
 private val ASPECT_NAMES = listOf("Fit  (original ratio)", "Fill  (stretch to screen)", "Zoom  (crop the edges)")
 private val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+
+/** Fast-forward steps: hold the right key = x2, then every press goes one step up, until OK / play is pressed. */
+private val FF_SPEEDS = floatArrayOf(2f, 3f, 4f, 6f, 8f)
+private fun ffName(v: Float) = "x" + (if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString())
 private fun speedName(v: Float) = if (v == 1f) "Normal" else (if (v == v.toInt().toFloat()) "${v.toInt()}x" else "${v}x")
 
 @Composable
