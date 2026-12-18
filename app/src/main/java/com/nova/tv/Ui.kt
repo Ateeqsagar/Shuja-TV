@@ -40,7 +40,11 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.rememberScrollState
@@ -165,6 +169,7 @@ fun NovaApp(vm: Vm, onExit: () -> Unit) {
             LoginScreen(vm)
         } else {
             Home(vm)
+            TrailerPreview(vm)
             if (vm.settingsOpen) SettingsScreen(vm)
             if (vm.detail != null) SeriesScreen(vm)
             if (vm.movie != null) MovieScreen(vm)
@@ -1111,6 +1116,19 @@ fun PosterCard(vm: Vm, item: Item, onClick: () -> Unit) {
     val mask = locked && !vm.unlocked
     var broken by remember(item.id) { mutableStateOf(false) }
     var badFetched by remember(item.id) { mutableStateOf(false) }
+    // Trailer pop-up: when a movie or series stays selected for a moment, its trailer starts in a small window
+    // on the side of the screen away from this card.
+    val cardX = remember { floatArrayOf(0f) }
+    val screenW = LocalConfiguration.current.screenWidthDp * LocalDensity.current.density
+    if (!live && !mask && item.type != T_EP && cfg.autoTrailer != 0) {
+        LaunchedEffect(f) {
+            if (f) {
+                delay(2500)
+                vm.startPreview(item, item.type == T_SERIES, cardX[0] > screenW / 2f)
+            }
+        }
+        DisposableEffect(f) { onDispose { if (f) vm.stopPreview(vm.itemKey(item)) } }
+    }
     val needsPoster = !live && !mask && (item.icon == null || broken)
     val fetched = if (needsPoster && !badFetched) vm.posters[vm.itemKey(item)] else null
     val shown: String? = fetched ?: (if (broken) null else item.icon)
@@ -1129,6 +1147,7 @@ fun PosterCard(vm: Vm, item: Item, onClick: () -> Unit) {
             .zIndex(if (f) 1f else 0f).graphicsLayer { scaleX = s; scaleY = s }
             .clip(shape).background(Panel)
             .border(3.dp, if (f) Color.White else Color.Transparent, shape)
+            .onGloballyPositioned { cardX[0] = it.boundsInWindow().center.x }
             .onFocusChanged { f = it.hasFocus }
             // Remote: hold OK (or Menu key) opens the menu (favorite, lock, hide). Touch: press and hold.
             .okHold(onHold = { vm.openMenu(item) }, onTap = onClick)
@@ -1503,6 +1522,7 @@ fun SettingRow(label: String, value: String, onClick: () -> Unit) {
 
 private fun onOff(b: Boolean) = if (b) "On" else "Off"
 private val PREVIEW_MODES = listOf("Off", "On", "On (even with 1 connection)")
+private val TRAILER_MODES = listOf("Off", "Muted", "With sound")
 private fun pick(list: List<String>, i: Int) = list[i.coerceIn(0, list.lastIndex)]
 
 private val FORMATS = listOf("HLS (m3u8)", "MPEG-TS")
@@ -1620,6 +1640,7 @@ fun SettingsScreen(vm: Vm) {
                 item { SettingRow("Live seek preview (Netflix style)", PREVIEW_MODES[c.previewMode.coerceIn(0, 2)]) { vm.updateCfg(c.copy(previewMode = (c.previewMode + 1) % PREVIEW_MODES.size)) } }
                 item { SettingRow("Resume where you left off", onOff(c.resume)) { vm.updateCfg(c.copy(resume = !c.resume)) } }
                 item { SettingRow("Autoplay next episode", onOff(c.autoNext)) { vm.updateCfg(c.copy(autoNext = !c.autoNext)) } }
+                item { SettingRow("Trailer pop-up when a title stays selected", pick(TRAILER_MODES, c.autoTrailer)) { vm.updateCfg(c.copy(autoTrailer = (c.autoTrailer + 1) % TRAILER_MODES.size)) } }
                 item { SettingRow("Connect as (user agent)", pick(AGENTS, c.ua)) { vm.updateCfg(c.copy(ua = (c.ua + 1) % AGENTS.size)) } }
 
                 item { SectionTitle("Layout") }

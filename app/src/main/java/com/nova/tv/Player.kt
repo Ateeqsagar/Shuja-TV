@@ -214,6 +214,9 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
     var speed by remember { mutableFloatStateOf(1f) }
     // Fast forward: 0 = off, otherwise the position in FF_SPEEDS (1 = x2, 2 = x3 ...)
     var ff by remember { mutableIntStateOf(0) }
+    // Right / fast-forward key held down: some remotes send no repeat events, so a timer also decides "held".
+    val rightIsDown = remember { booleanArrayOf(false) }
+    var rightPress by remember { mutableIntStateOf(0) }
     val okLong = remember { booleanArrayOf(false) }
     var numBuf by remember { mutableStateOf("") }
     var sleepMin by remember { mutableIntStateOf(0) }
@@ -501,7 +504,7 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
         ping++
     }
     fun ffStart() {
-        if (cur.live) return
+        if (cur.live || ff > 0) return
         scrub = null
         hold = null
         ffApply(1)
@@ -509,6 +512,13 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
     fun ffUp() { if (ff in 1 until FF_SPEEDS.size) ffApply(ff + 1) }
     fun ffDown() { if (ff > 0) ffApply(ff - 1) }
     fun ffStop() { if (ff > 0) ffApply(0) }
+    // Right key held for 0.4 s (or still down when the timer ends) = fast forward at x2.
+    LaunchedEffect(rightPress) {
+        if (rightPress > 0) {
+            delay(400)
+            if (rightIsDown[0] && ff == 0 && !cur.live) ffStart()
+        }
+    }
     // A new video (next episode, another channel) always starts at normal speed.
     LaunchedEffect(idx) { if (ff != 0) ffApply(0) }
 
@@ -568,6 +578,7 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
                     return@onPreviewKeyEvent true
                 }
             }
+            if (e.type == KeyEventType.KeyUp && (k == Key.DirectionRight || k == Key.MediaFastForward)) rightIsDown[0] = false
             if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent dpad
             val dg = digitOf(k)
             if (dg >= 0 && item.live) {
@@ -597,12 +608,14 @@ private fun PlayerBody(list: List<Item>, start: Int, vm: Vm, onExit: () -> Unit)
                         if (ff > 0) {
                             // Fast forward is on: every new press goes one step faster (x3, x4 ...).
                             if (rep == 0) ffUp()
-                        } else if (k == Key.MediaFastForward) {
-                            if (rep == 0) ffStart()
                         } else if (rep == 0) {
+                            // A tap skips ahead; if the key stays down, the timer below turns it into fast forward.
+                            rightIsDown[0] = true
+                            rightPress++
                             seekBy(1)
-                        } else if (rep == 1) {
-                            // Key held down: cancel the small skip and switch to fast forward at x2.
+                        } else {
+                            // Repeat events = key held down: cancel the small skip and start fast forward at x2.
+                            rightIsDown[0] = true
                             ffStart()
                         }
                     }

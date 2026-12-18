@@ -94,7 +94,14 @@ class Hist(val item: Item, val series: Item?, val at: Long)
 class ResumeReq(val list: List<Item>, val index: Int, val posMs: Long)
 
 /** The trailer screen: searching = still looking for a trailer, otherwise trailer says what was found (may be empty). */
-class TrailerReq(val title: String, val trailer: Trailer, val searching: Boolean)
+class TrailerReq(
+    val title: String, val searching: Boolean, val options: List<StreamOption>,
+    /** YouTube video id when there is one (for "Open in YouTube"). */
+    val ytId: String, val note: String, val at: Long
+)
+
+/** The pop-up trailer window: which title, and on which side of the screen it appears. */
+class PreviewReq(val item: Item, val left: Boolean, val req: TrailerReq)
 
 class PinReq(val title: String, val create: Boolean, val onOk: () -> Unit)
 class MenuTarget(val item: Item, val catId: String, val catName: String)
@@ -133,7 +140,9 @@ data class Cfg(
     val seekB: Int = 1,
     val meta: Boolean = true,
     // 0 = off, 1 = on (skipped on accounts with only 1 connection), 2 = always on
-    val previewMode: Int = 1
+    val previewMode: Int = 1,
+    // Trailer pop-up when a title stays selected: 0 = off, 1 = muted, 2 = with sound
+    val autoTrailer: Int = 2
 ) {
     val preview: Boolean get() = previewMode != 0
 }
@@ -164,7 +173,8 @@ fun loadCfg(sp: SharedPreferences): Cfg {
         seekF = sp.getInt("seekF", d.seekF).coerceIn(0, SEEK_STEPS.lastIndex),
         seekB = sp.getInt("seekB", d.seekB).coerceIn(0, SEEK_STEPS.lastIndex),
         meta = sp.getBoolean("meta", d.meta),
-        previewMode = sp.getInt("pvMode", if (sp.getBoolean("preview", true)) 1 else 0).coerceIn(0, 2)
+        previewMode = sp.getInt("pvMode", if (sp.getBoolean("preview", true)) 1 else 0).coerceIn(0, 2),
+        autoTrailer = sp.getInt("autoTrailer", d.autoTrailer).coerceIn(0, 2)
     )
 }
 
@@ -178,6 +188,7 @@ fun saveCfg(sp: SharedPreferences, c: Cfg) {
         .putInt("layout", c.layout).putInt("cardSize", c.cardSize).putBoolean("titles", c.titles)
         .putBoolean("contRow", c.contRow).putBoolean("recentRow", c.recentRow)
         .putInt("seekF", c.seekF).putInt("seekB", c.seekB).putBoolean("meta", c.meta).putInt("pvMode", c.previewMode).putBoolean("preview", c.previewMode != 0)
+        .putInt("autoTrailer", c.autoTrailer)
         .apply()
 }
 
@@ -585,6 +596,10 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
     // ---- trailer ----
     var trailerReq by mutableStateOf<TrailerReq?>(null); private set
     private var trailerJob: Job? = null
+    var previewReq by mutableStateOf<PreviewReq?>(null); private set
+    private var previewJob: Job? = null
+    private var previewKey: String? = null
+    private val trailerCache = HashMap<String, TrailerReq>()
 
     // ---- favorites ----
     var favKeys by mutableStateOf<Set<String>>(favSp.getStringSet("k", emptySet())?.toSet() ?: emptySet()); private set
@@ -865,7 +880,7 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
         hist = emptyList(); histSp.edit().clear().apply()
         profilePick = false; listPick = null
         m3uEps = emptyMap(); showIntro = false; movie = null; movieMeta = null; posters.clear()
-        closeTrailer(); posterRetryAt.clear()
+        closeTrailer(); stopPreview(); trailerCache.clear(); posterRetryAt.clear()
     }
 
     // ---- rows / search ----
@@ -986,30 +1001,79 @@ class Vm(private val app: Application) : AndroidViewModel(app) {
     }
 
     // ---- trailers ----
+    /** Finds the trailer of a title and a playable link for it. Found links are kept for a few hours. */
+    private suspend fun resolveTrailer(item: Item, series: Boolean, known: Meta?): TrailerReq {
+        val key = itemKey(item)
+        val hit = trailerCache[key]
+        if (hit != null && System.currentTimeMillis() - hit.at < 3 * 3600_000L) return hit
+        var t = parseTrailer(known?.trailer ?: "")
+        if (!t.ok) {
+            try {
+                t = MetaLookup.trailer(item.name, series, ua())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+            }
+        }
+        val now = System.currentTimeMillis()
+        if (!t.ok) return TrailerReq(item.name, false, emptyList(), "", "", now)
+        val res = if (t.url.isNotBlank()) StreamResult(listOf(StreamOption("clip", t.url, null, ua())), "") else YtStream.resolve(t.yt)
+        val r = TrailerReq(item.name, false, res.options, t.yt, res.note, now)
+        if (res.options.isNotEmpty()) trailerCache[key] = r
+        return r
+    }
+
     /**
-     * Opens the trailer screen for a movie or series. The link the provider already gave is used first;
-     * otherwise the trailer is looked up online. The screen shows "searching" meanwhile.
+     * Opens the full-screen trailer for a movie or series. The link the provider already gave is used first;
+     * otherwise the trailer is looked up online. The screen shows "Finding trailer" meanwhile.
      */
     fun openTrailer(item: Item, series: Boolean, known: Meta?) {
+        stopPreview()
         trailerJob?.cancel()
-        trailerReq = TrailerReq(item.name, Trailer(), true)
+        trailerReq = TrailerReq(item.name, true, emptyList(), "", "", 0L)
         trailerJob = viewModelScope.launch {
-            var t = parseTrailer(known?.trailer ?: "")
-            if (!t.ok) {
-                try {
-                    t = MetaLookup.trailer(item.name, series, ua())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                }
+            val r = try {
+                resolveTrailer(item, series, known)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                TrailerReq(item.name, false, emptyList(), "", e.javaClass.simpleName, 0L)
             }
-            trailerReq = TrailerReq(item.name, t, false)
+            trailerReq = r
         }
     }
 
     fun closeTrailer() {
         trailerJob?.cancel()
         trailerReq = null
+    }
+
+    /** A title has stayed selected for a moment: look its trailer up and, when found, pop the small window up. */
+    fun startPreview(item: Item, series: Boolean, onLeft: Boolean) {
+        if (cfg.autoTrailer == 0 || playing != null || movie != null || detail != null || trailerReq != null) return
+        val key = itemKey(item)
+        if (previewKey == key) return
+        previewJob?.cancel()
+        previewKey = key
+        previewJob = viewModelScope.launch {
+            val r = try {
+                resolveTrailer(item, series, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                return@launch
+            }
+            if (r.options.isNotEmpty() && previewKey == key) previewReq = PreviewReq(item, onLeft, r)
+        }
+    }
+
+    /** Closes the pop-up. With a key, only if the pop-up belongs to that title (a card losing focus must not close the next card's pop-up). */
+    fun stopPreview(key: String? = null) {
+        if (key != null && key != previewKey) return
+        previewJob?.cancel()
+        previewJob = null
+        previewKey = null
+        previewReq = null
     }
 
     fun play(list: List<Item>, i: Int) {
